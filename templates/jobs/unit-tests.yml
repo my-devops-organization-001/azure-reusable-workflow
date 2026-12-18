@@ -1,0 +1,63 @@
+# .azure/templates/jobs/unit-tests.yml
+parameters:
+  - name: dotnetVersion
+    type: string
+    default: '8.0.x'
+  - name: buildConfiguration
+    type: string
+    default: 'Release'
+  - name: testProjects
+    type: string
+    default: '**/*UnitTests.csproj'
+  - name: dependsOn
+    type: object
+    default: []
+
+jobs:
+  - job: UnitTests
+    workspace: { clean: none }
+    displayName: 'Unit Tests'
+    dependsOn: ${{ parameters.dependsOn }}
+    steps:
+      - checkout: none
+        clean: true
+
+      - task: UseDotNet@2
+        displayName: 'Install .NET SDK'
+        inputs:
+          packageType: 'sdk'
+          version: ${{ parameters.dotnetVersion }}
+
+      - task: DotNetCoreCLI@2
+        displayName: 'Restore'
+        inputs:
+          command: 'restore'
+          projects: '**/*.csproj'
+
+      - task: DotNetCoreCLI@2
+        displayName: 'Build'
+        inputs:
+          command: 'build'
+          projects: '**/*.csproj'
+          arguments: '--configuration ${{ parameters.buildConfiguration }} --no-restore'
+
+      - bash: mkdir -p "$(Agent.TempDirectory)/UnitTestResults"
+        displayName: 'Prepare test results directory'
+
+      - task: DotNetCoreCLI@2
+        displayName: 'Run Unit Tests'
+        inputs:
+          command: 'test'
+          projects: ${{ parameters.testProjects }}
+          arguments: >-
+            --configuration ${{ parameters.buildConfiguration }}
+            --no-restore
+            --logger "trx;LogFileName=unit-tests.trx"
+            --results-directory "$(Agent.TempDirectory)/UnitTestResults"
+
+      - task: PublishPipelineArtifact@1
+        displayName: 'Publish unit test results'
+        condition: always()
+        inputs:
+          targetPath: '$(Agent.TempDirectory)/UnitTestResults'
+          artifact: 'UnitTestResults'

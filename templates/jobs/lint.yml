@@ -1,0 +1,34 @@
+parameters:
+  - name: dotnetVersion
+    type: string
+    default: '8.0.x'
+  - name: project
+    type: string
+    default: "project"
+
+jobs:
+  - job: Lint
+    displayName: Lint .NET source
+    workspace:
+      clean: none
+    variables:
+      repoWorkingDir: $[ stageDependencies.Checkout.checkoutJob.outputs['checkoutRepo.clonePath'] ]
+    steps:
+      - checkout: none
+
+      - task: UseDotNet@2
+        displayName: Install .NET SDK
+        inputs:
+          packageType: sdk
+          version: ${{ parameters.dotnetVersion }}
+
+      - bash: |
+          set -euo pipefail
+          if ! dotnet format whitespace --folder --verify-no-changes "${CLONE_PATH}"; then
+            echo "##vso[task.logissue type=error]Source formatting issues detected. Please run 'dotnet format' locally to fix them."
+            exit 1
+          fi
+        displayName: Verify source formatting
+        name: lintStep
+        env:
+          CLONE_PATH: ${{ parameter.project }}

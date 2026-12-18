@@ -1,0 +1,59 @@
+parameters:
+  - name: buildConfiguration
+    type: string
+    default: Release
+  - name: solution                  # relative to the cloned app repo; set it to avoid building test-only projects twice
+    type: string
+    default: ''
+
+jobs:
+  - job: Build
+    displayName: Restore from Nexus and compile
+    variables:
+      appDir:       $[ stageDependencies.Checkout.checkoutJob.outputs['checkoutRepo.clonePath'] ]
+      nexusUser:    $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_USER'] ]
+      nexusToken:   $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_TOKEN'] ]
+      nugetGroupUrl: $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_NUGET_GROUP_URL'] ]
+    steps:
+      - checkout: none
+
+      - bash: |
+          set -Eeuo pipefail
+          command -v dotnet >/dev/null || { echo "##vso[task.logissue type=error]dotnet missing from agent image"; exit 1; }
+          [[ -d "$APP_DIR" ]] || { echo "##vso[task.logissue type=error]Source not found: $APP_DIR"; exit 1; }
+          : "${NUGET_GROUP_URL:?}"
+
+          # Temporary NuGet config: Nexus is the ONLY source; removed on exit
+          NUGET_CFG="$(mktemp)"; chmod 600 "$NUGET_CFG"
+          trap 'rm -f "$NUGET_CFG"' EXIT
+          cat > "$NUGET_CFG" <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="nexus" value="${NUGET_GROUP_URL}" />
+            </packageSources>
+            <packageSourceCredentials>
+              <nexus>
+                <add key="Username" value="${NEXUS_USER}" />
+                <add key="ClearTextPassword" value="${NEXUS_TOKEN}" />
+              </nexus>
+            </packageSourceCredentials>
+          </configuration>
+          EOF
+
+          cd "$APP_DIR"
+          target="${SOLUTION:-}"
+
+          dotnet restore ${target:+"$target"} --configfile "$NUGET_CFG" --verbosity minimal
+          dotnet build   ${target:+"$target"} --configuration "$CONFIGURATION" --no-restore
+        displayName: Restore (Nexus only) and build
+        env:
+          APP_DIR: $(appDir)
+          NUGET_GROUP_URL: $(nugetGroupUrl)
+          NEXUS_USER: $(nexusUser)
+          NEXUS_TOKEN: $(nexusToken)
+          CONFIGURATION: ${{ parameters.buildConfiguration }}
+          SOLUTION: ${{ parameters.solution }}
+          DOTNET_CLI_TELEMETRY_OPTOUT: 1
+          DOTNET_NOLOGO: 1

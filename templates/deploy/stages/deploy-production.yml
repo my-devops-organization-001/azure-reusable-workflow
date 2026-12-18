@@ -1,0 +1,32 @@
+# .azure/templates/deploy/stages/deploy-production.yml
+parameters:
+  - name: imageName
+    type: string
+  - name: imageTag
+    type: string
+  - name: dockerRegistry
+    type: string
+  - name: aksServiceConnection
+    type: string
+  - name: dependsOn
+    type: string
+    default: 'Deploy_Staging'
+
+stages:
+  - stage: Deploy_Production
+    displayName: 'Deploy to Production'
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    variables:
+      - group: banking-app-production
+    jobs:
+      - template: ../deploy-aks.yml
+        parameters:
+          environment: 'production'
+          aksServiceConnection: ${{ parameters.aksServiceConnection }}
+          aksNamespace: 'banking-prod'
+          imageName: ${{ parameters.imageName }}
+          imageTag: ${{ parameters.imageTag }}
+          dockerRegistry: ${{ parameters.dockerRegistry }}
+          helmReleaseName: 'banking-api-prod'
+          serviceAccountName: 'banking-api-production'

@@ -1,0 +1,214 @@
+# . Use ephemeral Compose stack in the job (recommended) to spin up infrastructure dep[endencies for the tests, e.g. databases, message brokers, etc.]
+parameters:
+  - name: scannerImage
+    type: string
+    default: ''            # optional override; otherwise taken from Vault/variables
+  - name: failOnWarnings
+    type: boolean
+    default: false
+  - name: imageRepository
+    type: string
+  - name: imageTag
+    type: string
+   # this idenfiy the path to docker compose file that spin up the dependency for the infrasture that the application depend on e.g database, redis, message queue
+  - name: composePath
+    type: string
+    default: "."
+
+jobs:
+  - job: DAST
+    displayName: Dynamic application security testing
+    variables:
+      nexusRegistry:   $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_REGISTRY'] ]
+      nexusUser:       $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_USER'] ]
+      nexusToken:      $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_TOKEN'] ]
+      nexusUrl:        $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_URL'] ]
+      nexusReportsRepo: $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_REPORTS_REPO'] ]
+      splunkUrl:       $[ stageDependencies.Prepare.prepareJob.outputs['vault.SPLUNK_URL'] ]
+      splunkToken:     $[ stageDependencies.Prepare.prepareJob.outputs['vault.SPLUNK_HEC_TOKEN'] ]
+      dastTargetUrl:   $[ stageDependencies.Prepare.prepareJob.outputs['vault.DAST_TARGET_URL'] ]
+      reportDir:       $(Build.ArtifactStagingDirectory)/dast
+    steps:
+      - checkout: none
+
+      # ------------------------------------------------------------------
+      # 1. Run the scan. Findings do NOT fail this step; the gate does (step 5).
+      # ------------------------------------------------------------------
+      - bash: |
+          set -Eeuo pipefail
+
+          if [[ -z "${DAST_TARGET_URL:-}" ]]; then
+            echo "##vso[task.logissue type=error]DAST_TARGET_URL is empty. Set it to a running, authorized test environment."
+            exit 1
+          fi
+          if [[ ! "$DAST_TARGET_URL" =~ ^https?:// ]]; then
+            echo "##vso[task.logissue type=error]DAST_TARGET_URL must start with http:// or https://"
+            exit 1
+          fi
+          command -v docker >/dev/null 2>&1 || { echo "##vso[task.logissue type=error]docker CLI missing from agent image"; exit 1; }
+
+          export DOCKER_CONFIG="$(mktemp -d)"
+          OUT_DIR="$(mktemp -d)"
+          chmod 777 "$OUT_DIR"              # c runs as uid 1000 inside the container
+          trap 'docker logout "$NEXUS_REGISTRY" >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG" "$OUT_DIR"' EXIT
+
+          printf '%s' "$NEXUS_TOKEN" | docker login "$NEXUS_REGISTRY" \
+            --username "$NEXUS_USER" --password-stdin
+          
+          # use your ZAP in your nexus
+          scanner="${NEXUS_REGISTRY}/security/owasp-zap:stable}"
+          # 
+          docker compose -f ${COMPOSE_PATH:-.} up -d 
+          # Run ZAP IMAGE 
+          set +e
+          docker run --rm \
+            -v "${OUT_DIR}:/zap/wrk:rw" \
+            "$scanner" \
+            zap-baseline.py -t "$DAST_TARGET_URL" -J dast.json -r dast.html
+          rc=$?
+          set -e
+
+          mkdir -p "$REPORT_DIR"
+          cp -a "${OUT_DIR}/." "${REPORT_DIR}/" || true
+
+          # hand the exit code to later steps (0 pass, 1 fail alerts, 2 warnings, 3+ error)
+          echo "##vso[task.setvariable variable=zapRc]${rc}"
+          echo "ZAP exit code: ${rc}"
+        displayName: Run OWASP ZAP baseline scan
+        env:
+          NEXUS_REGISTRY: $(nexusRegistry)
+          NEXUS_USER: $(nexusUser)
+          NEXUS_TOKEN: $(nexusToken)
+          DAST_TARGET_URL: $(dastTargetUrl)
+          ZAP_SCANNER_IMAGE: ${{ parameters.scannerImage }}
+          REPORT_DIR: $(reportDir)
+          COMPOSE_PATH: ${{ paramters.composePath }}
+
+      # ------------------------------------------------------------------
+      # 2. Build an audit manifest (metadata + checksums)
+      # ------------------------------------------------------------------
+      - bash: |
+          set -Eeuo pipefail
+          cd "$REPORT_DIR"
+          files=$(ls -1 | grep -v '^manifest.json$' || true)
+          checksums=$(for f in $files; do
+            jq -n --arg f "$f" --arg h "$(sha256sum "$f" | cut -d' ' -f1)" '{file:$f, sha256:$h}'
+          done | jq -s '.')
+          jq -n \
+            --arg build "$BUILD_BUILDID" \
+            --arg buildNumber "$BUILD_BUILDNUMBER" \
+            --arg attempt "$SYSTEM_JOBATTEMPT" \
+            --arg pipeline "$BUILD_DEFINITIONNAME" \
+            --arg pipelineCommit "$BUILD_SOURCEVERSION" \
+            --arg repo "$IMAGE_REPOSITORY" \
+            --arg tag "$IMAGE_TAG" \
+            --arg target "$DAST_TARGET_URL" \
+            --arg rc "$ZAP_RC" \
+            --arg by "$BUILD_REQUESTEDFOR" \
+            --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson files "$checksums" \
+            '{timestamp:$ts, build_id:$build, build_number:$buildNumber, job_attempt:$attempt,
+              pipeline:$pipeline, pipeline_commit:$pipelineCommit, image:($repo+":"+$tag),
+              target_url:$target, zap_exit_code:($rc|tonumber), requested_by:$by, files:$files}' \
+            > manifest.json
+        displayName: Create audit manifest
+        condition: and(always(), ne(variables['zapRc'], ''))
+        env:
+          REPORT_DIR: $(reportDir)
+          ZAP_RC: $(zapRc)
+          IMAGE_REPOSITORY: ${{ parameters.imageRepository }}
+          IMAGE_TAG: ${{ parameters.imageTag }}
+          DAST_TARGET_URL: $(dastTargetUrl)
+
+      # ------------------------------------------------------------------
+      # 3. Upload to Nexus raw repository (record and audit). Failure fails the job.
+      # ------------------------------------------------------------------
+      - bash: |
+          set -Eeuo pipefail
+          : "${NEXUS_URL:?}" "${NEXUS_REPORTS_REPO:?}"
+          base="${NEXUS_URL%/}/repository/${NEXUS_REPORTS_REPO}/${IMAGE_REPOSITORY}/${BUILD_BUILDID}-${SYSTEM_JOBATTEMPT}"
+
+          for f in "$REPORT_DIR"/*; do
+            name="$(basename "$f")"
+            # credentials via stdin config: not visible in ps or logs
+            printf 'user = "%s:%s"\n' "$NEXUS_USER" "$NEXUS_TOKEN" | \
+              curl --silent --show-error --fail --max-time 60 --config - \
+                   --upload-file "$f" "${base}/${name}"
+            echo "Uploaded ${name}"
+          done
+          echo "Reports stored at: ${base}/"
+        displayName: Upload reports to Nexus
+        condition: and(always(), ne(variables['zapRc'], ''))
+        env:
+          NEXUS_URL: $(nexusUrl)
+          NEXUS_REPORTS_REPO: $(nexusReportsRepo)
+          NEXUS_USER: $(nexusUser)
+          NEXUS_TOKEN: $(nexusToken)
+          REPORT_DIR: $(reportDir)
+          IMAGE_REPOSITORY: ${{ parameters.imageRepository }}
+
+      # ------------------------------------------------------------------
+      # 4. Send summary + findings to Splunk. Failure only warns.
+      # ------------------------------------------------------------------
+      - bash: |
+          set -Eeuo pipefail
+          report="$REPORT_DIR/dast.json"
+          [[ -f "$report" ]] || { echo "##vso[task.logissue type=warning]No dast.json, nothing to send to Splunk"; exit 0; }
+
+          payload="$(mktemp)"
+          trap 'rm -f "$payload"' EXIT
+
+          jq -c --arg build "$BUILD_BUILDID" --arg repo "$IMAGE_REPOSITORY" --arg tag "$IMAGE_TAG" --arg rc "$ZAP_RC" '
+            {time: now, sourcetype:"azdo:dast",
+             event:{type:"summary", build:$build, repo:$repo, tag:$tag, exit_code:($rc|tonumber),
+                    high:   ([.site[].alerts[] | select(.riskcode=="3")] | length),
+                    medium: ([.site[].alerts[] | select(.riskcode=="2")] | length),
+                    low:    ([.site[].alerts[] | select(.riskcode=="1")] | length)}}' "$report" >> "$payload"
+
+          jq -c --arg build "$BUILD_BUILDID" --arg repo "$IMAGE_REPOSITORY" '
+            .site[].alerts[] |
+            {time: now, sourcetype:"azdo:dast",
+             event:{type:"finding", build:$build, repo:$repo, name:.name, risk:.riskdesc,
+                    count:(.count|tonumber), cweid:.cweid}}' "$report" >> "$payload"
+
+          printf 'header = "Authorization: Splunk %s"\n' "$SPLUNK_HEC_TOKEN" | \
+            curl --silent --show-error --fail --max-time 30 --config - \
+                 --data-binary @"$payload" "${SPLUNK_URL%/}/services/collector/event" \
+            && echo "Sent results to Splunk" \
+            || echo "##vso[task.logissue type=warning]Splunk upload failed"
+        displayName: Send results to Splunk
+        condition: and(always(), ne(variables['zapRc'], ''))
+        env:
+          SPLUNK_URL: $(splunkUrl)
+          SPLUNK_HEC_TOKEN: $(splunkToken)
+          REPORT_DIR: $(reportDir)
+          ZAP_RC: $(zapRc)
+          IMAGE_REPOSITORY: ${{ parameters.imageRepository }}
+          IMAGE_TAG: ${{ parameters.imageTag }}
+
+      - task: PublishPipelineArtifact@1
+        displayName: Publish DAST reports
+        condition: and(always(), ne(variables['zapRc'], ''))
+        inputs:
+          targetPath: '$(reportDir)'
+          artifact: DASTReport
+
+      # ------------------------------------------------------------------
+      # 5. Gate: decide pass/fail after everything has been recorded
+      # ------------------------------------------------------------------
+      - bash: |
+          case "$ZAP_RC" in
+            0) echo "DAST passed" ;;
+            1) echo "##vso[task.logissue type=error]ZAP found FAIL-level alerts"; exit 1 ;;
+            2) if [[ "$FAIL_ON_WARNINGS" == "True" ]]; then
+                 echo "##vso[task.logissue type=error]ZAP found warnings"; exit 1
+               else
+                 echo "##vso[task.logissue type=warning]ZAP found warnings"
+               fi ;;
+            *) echo "##vso[task.logissue type=error]ZAP scan failed to run (exit $ZAP_RC)"; exit 1 ;;
+          esac
+        displayName: Apply DAST result
+        condition: and(always(), ne(variables['zapRc'], ''))
+        env:
+          ZAP_RC: $(zapRc)
+          FAIL_ON_WARNINGS: ${{ parameters.failOnWarnings }}

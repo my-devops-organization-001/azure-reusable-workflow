@@ -1,0 +1,181 @@
+parameters:
+  - name: semgrepConfigPath
+    type: string
+    default: .semgrep.yml          # relative to the cloned app repo
+  - name: semgrepImage
+    type: string
+    default: ''                    # optional override of the pinned Nexus image
+  - name: imageRepository
+    type: string
+  - name: imageTag
+    type: string
+
+jobs:
+  - job: SAST
+    displayName: Static application security testing
+    variables:
+      appDir:           $[ stageDependencies.Checkout.checkoutJob.outputs['checkoutRepo.clonePath'] ]
+      nexusRegistry:    $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_REGISTRY'] ]
+      nexusUser:        $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_USER'] ]
+      nexusToken:       $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_TOKEN'] ]
+      nexusUrl:         $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_URL'] ]
+      nexusReportsRepo: $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_REPORTS_REPO'] ]
+      splunkUrl:        $[ stageDependencies.Prepare.prepareJob.outputs['vault.SPLUNK_URL'] ]
+      splunkToken:      $[ stageDependencies.Prepare.prepareJob.outputs['vault.SPLUNK_HEC_TOKEN'] ]
+      reportDir:        $(Build.ArtifactStagingDirectory)/sast
+    steps:
+      - checkout: none
+
+      # 1. Scan (findings do not fail this step; the gate in step 5 does)
+      - bash: |
+          set -Eeuo pipefail
+          command -v docker >/dev/null 2>&1 || { echo "##vso[task.logissue type=error]docker CLI missing from agent image"; exit 1; }
+          [[ -d "$APP_DIR" ]] || { echo "##vso[task.logissue type=error]Source not found: $APP_DIR"; exit 1; }
+          [[ -f "$APP_DIR/$SEMGREP_CONFIG" ]] || { echo "##vso[task.logissue type=error]Rules file not found: $SEMGREP_CONFIG"; exit 1; }
+
+          export DOCKER_CONFIG="$(mktemp -d)"
+          CT="semgrep-${BUILD_BUILDID}-${SYSTEM_JOBATTEMPT}"
+          cleanup() {
+            docker rm -f "$CT" >/dev/null 2>&1 || true
+            docker logout "$NEXUS_REGISTRY" >/dev/null 2>&1 || true
+            rm -rf "$DOCKER_CONFIG"
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$NEXUS_TOKEN" | docker login "$NEXUS_REGISTRY" -u "$NEXUS_USER" --password-stdin
+          image="${SEMGREP_IMAGE:-${NEXUS_REGISTRY}/security/semgrep:1.100.0}"
+
+          # No bind mounts: the agent talks to the host daemon, so host paths differ.
+          # Create the container, copy the source in, run, copy the report out.
+          docker create --name "$CT" --workdir /src "$image" \
+            semgrep scan --error --metrics=off --disable-version-check \
+              --config "/src/${SEMGREP_CONFIG}" \
+              --json --output /tmp/semgrep.json /src >/dev/null
+          docker cp "${APP_DIR}/." "${CT}:/src"
+
+          set +e
+          docker start -a "$CT"
+          rc=$?
+          set -e
+
+          mkdir -p "$REPORT_DIR"
+          docker cp "${CT}:/tmp/semgrep.json" "$REPORT_DIR/semgrep.json" || true
+
+          commit="$(git -C "$APP_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+          echo "##vso[task.setvariable variable=appCommit]${commit}"
+          # 0 clean, 1 findings (--error), 2+ scan error
+          echo "##vso[task.setvariable variable=semgrepRc]${rc}"
+          echo "Semgrep exit code: ${rc}"
+        displayName: Run Semgrep
+        env:
+          APP_DIR: $(appDir)
+          SEMGREP_CONFIG: ${{ parameters.semgrepConfigPath }}
+          SEMGREP_IMAGE: ${{ parameters.semgrepImage }}
+          NEXUS_REGISTRY: $(nexusRegistry)
+          NEXUS_USER: $(nexusUser)
+          NEXUS_TOKEN: $(nexusToken)
+          REPORT_DIR: $(reportDir)
+
+      # 2. Audit manifest
+      - bash: |
+          set -Eeuo pipefail
+          cd "$REPORT_DIR"
+          checksums=$(for f in $(ls -1 | grep -v '^manifest.json$'); do
+            jq -n --arg f "$f" --arg h "$(sha256sum "$f" | cut -d' ' -f1)" '{file:$f, sha256:$h}'
+          done | jq -s '.')
+          jq -n --arg build "$BUILD_BUILDID" --arg attempt "$SYSTEM_JOBATTEMPT" \
+                --arg image "${IMAGE_REPOSITORY}:${IMAGE_TAG}" --arg commit "$APP_COMMIT" \
+                --arg rc "$SEMGREP_RC" --arg by "$BUILD_REQUESTEDFOR" \
+                --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson files "$checksums" \
+            '{timestamp:$ts, build_id:$build, job_attempt:$attempt, image:$image,
+              app_commit:$commit, semgrep_exit_code:($rc|tonumber), requested_by:$by, files:$files}' \
+            > manifest.json
+        displayName: Create audit manifest
+        condition: and(always(), ne(variables['semgrepRc'], ''))
+        env:
+          REPORT_DIR: $(reportDir)
+          SEMGREP_RC: $(semgrepRc)
+          APP_COMMIT: $(appCommit)
+          IMAGE_REPOSITORY: ${{ parameters.imageRepository }}
+          IMAGE_TAG: ${{ parameters.imageTag }}
+
+      # 3. Nexus raw repository (audit record; failure fails the job)
+      - bash: |
+          set -Eeuo pipefail
+          : "${NEXUS_URL:?}" "${NEXUS_REPORTS_REPO:?}"
+          base="${NEXUS_URL%/}/repository/${NEXUS_REPORTS_REPO}/${IMAGE_REPOSITORY}/sast/${BUILD_BUILDID}-${SYSTEM_JOBATTEMPT}"
+          for f in "$REPORT_DIR"/*; do
+            printf 'user = "%s:%s"\n' "$NEXUS_USER" "$NEXUS_TOKEN" | \
+              curl --silent --show-error --fail --max-time 60 --config - \
+                   --upload-file "$f" "${base}/$(basename "$f")"
+            echo "Uploaded $(basename "$f")"
+          done
+        displayName: Upload reports to Nexus
+        condition: and(always(), ne(variables['semgrepRc'], ''))
+        env:
+          NEXUS_URL: $(nexusUrl)
+          NEXUS_REPORTS_REPO: $(nexusReportsRepo)
+          NEXUS_USER: $(nexusUser)
+          NEXUS_TOKEN: $(nexusToken)
+          REPORT_DIR: $(reportDir)
+          IMAGE_REPOSITORY: ${{ parameters.imageRepository }}
+
+      # 4. Splunk (summary plus one event per finding; failure only warns)
+      - bash: |
+          set -Eeuo pipefail
+          report="$REPORT_DIR/semgrep.json"
+          [[ -f "$report" ]] || { echo "##vso[task.logissue type=warning]No semgrep.json, nothing to send"; exit 0; }
+          payload="$(mktemp)"; trap 'rm -f "$payload"' EXIT
+
+          jq -c --arg build "$BUILD_BUILDID" --arg repo "$IMAGE_REPOSITORY" --arg tag "$IMAGE_TAG" \
+                --arg commit "$APP_COMMIT" --arg rc "$SEMGREP_RC" '
+            {time: now, sourcetype:"azdo:sast",
+             event:{type:"summary", build:$build, repo:$repo, tag:$tag, commit:$commit,
+                    exit_code:($rc|tonumber),
+                    total:  (.results|length),
+                    high:   ([.results[]|select(.extra.severity=="ERROR")]|length),
+                    medium: ([.results[]|select(.extra.severity=="WARNING")]|length),
+                    low:    ([.results[]|select(.extra.severity=="INFO")]|length),
+                    scan_errors: (.errors|length)}}' "$report" >> "$payload"
+
+          jq -c --arg build "$BUILD_BUILDID" --arg repo "$IMAGE_REPOSITORY" '
+            .results[] |
+            {time: now, sourcetype:"azdo:sast",
+             event:{type:"finding", build:$build, repo:$repo, rule:.check_id,
+                    severity:.extra.severity, file:.path, line:.start.line,
+                    message:.extra.message, cwe:(.extra.metadata.cwe // null)}}' "$report" >> "$payload"
+
+          printf 'header = "Authorization: Splunk %s"\n' "$SPLUNK_HEC_TOKEN" | \
+            curl --silent --show-error --fail --max-time 30 --config - \
+                 --data-binary @"$payload" "${SPLUNK_URL%/}/services/collector/event" \
+            && echo "Sent results to Splunk" \
+            || echo "##vso[task.logissue type=warning]Splunk upload failed"
+        displayName: Send results to Splunk
+        condition: and(always(), ne(variables['semgrepRc'], ''))
+        env:
+          SPLUNK_URL: $(splunkUrl)
+          SPLUNK_HEC_TOKEN: $(splunkToken)
+          REPORT_DIR: $(reportDir)
+          SEMGREP_RC: $(semgrepRc)
+          APP_COMMIT: $(appCommit)
+          IMAGE_REPOSITORY: ${{ parameters.imageRepository }}
+          IMAGE_TAG: ${{ parameters.imageTag }}
+
+      - task: PublishPipelineArtifact@1
+        displayName: Publish SAST report
+        condition: and(always(), ne(variables['semgrepRc'], ''))
+        inputs:
+          targetPath: '$(reportDir)'
+          artifact: SASTReport
+
+      # 5. Gate
+      - bash: |
+          case "$SEMGREP_RC" in
+            0) echo "SAST passed" ;;
+            1) echo "##vso[task.logissue type=error]Semgrep found issues"; exit 1 ;;
+            *) echo "##vso[task.logissue type=error]Semgrep failed to run (exit $SEMGREP_RC)"; exit 1 ;;
+          esac
+        displayName: Apply SAST result
+        condition: and(always(), ne(variables['semgrepRc'], ''))
+        env:
+          SEMGREP_RC: $(semgrepRc)

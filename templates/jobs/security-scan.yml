@@ -1,0 +1,147 @@
+parameters:
+  - name: packProjects            # csproj files to pack and push; empty = scan only
+    type: object
+    default: []                   # e.g. ['src/MyLib/MyLib.csproj']
+  - name: versionPrefix
+    type: string
+    default: '1.0'                # final version = <prefix>.<BuildId>
+  - name: imageRepository
+    type: string
+
+jobs:
+  - job: DependencyScan
+    displayName: Dependency scan, then publish packages
+    variables:
+      appDir:           $[ stageDependencies.Checkout.checkoutJob.outputs['checkoutRepo.clonePath'] ]
+      nexusUser:        $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_USER'] ]
+      nexusToken:       $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_TOKEN'] ]
+      nexusUrl:         $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_URL'] ]
+      nexusReportsRepo: $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_REPORTS_REPO'] ]
+      nugetPushUrl:     $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_NUGET_URL'] ]
+      nugetApiKey:      $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_NUGET_API_KEY'] ]
+      reportDir:        $(Build.ArtifactStagingDirectory)/dependency-scan
+    steps:
+      - checkout: none
+
+      # 1. Restore and scan. Findings do not fail this step; the gate does.
+      - bash: |
+          set -Eeuo pipefail
+          for t in dotnet jq; do
+            command -v "$t" >/dev/null 2>&1 || { echo "##vso[task.logissue type=error]$t missing from agent image"; exit 1; }
+          done
+          [[ -d "$APP_DIR" ]] || { echo "##vso[task.logissue type=error]Source not found: $APP_DIR"; exit 1; }
+
+          mkdir -p "$REPORT_DIR"
+          cd "$APP_DIR"
+          dotnet restore
+
+          set +e
+          dotnet list package --vulnerable --include-transitive --format json \
+            > "$REPORT_DIR/dependency-scan.json" 2> "$REPORT_DIR/dependency-scan.err"
+          rc=$?
+          set -e
+
+          # an empty or invalid report must never look like a pass
+          if [[ $rc -ne 0 ]] || ! jq -e '.projects | length > 0' "$REPORT_DIR/dependency-scan.json" >/dev/null 2>&1; then
+            rc=3
+          fi
+
+          count=0
+          if [[ $rc -eq 0 ]]; then
+            count=$(jq '[.projects[]?.frameworks[]?
+                         | (.topLevelPackages[]?, .transitivePackages[]?)
+                         | .vulnerabilities[]?
+                         | select(.severity=="High" or .severity=="Critical")] | length' \
+                    "$REPORT_DIR/dependency-scan.json")
+          fi
+          echo "##vso[task.setvariable variable=depScanRc]${rc}"
+          echo "##vso[task.setvariable variable=highCriticalCount]${count}"
+          echo "High/Critical findings: ${count}"
+        displayName: Restore and scan dependencies
+        env:
+          APP_DIR: $(appDir)
+          REPORT_DIR: $(reportDir)
+          DOTNET_CLI_TELEMETRY_OPTOUT: 1
+
+      # 2. Audit copy in Nexus raw repo, always (also when the scan fails)
+      - bash: |
+          set -Eeuo pipefail
+          base="${NEXUS_URL%/}/repository/${NEXUS_REPORTS_REPO}/${IMAGE_REPOSITORY}/dependency-scan/${BUILD_BUILDID}-${SYSTEM_JOBATTEMPT}"
+          for f in "$REPORT_DIR"/*; do
+            printf 'user = "%s:%s"\n' "$NEXUS_USER" "$NEXUS_TOKEN" | \
+              curl --silent --show-error --fail --max-time 60 --config - \
+                   --upload-file "$f" "${base}/$(basename "$f")"
+            echo "Uploaded $(basename "$f")"
+          done
+        displayName: Upload scan report to Nexus
+        condition: and(always(), ne(variables['depScanRc'], ''))
+        env:
+          NEXUS_URL: $(nexusUrl)
+          NEXUS_REPORTS_REPO: $(nexusReportsRepo)
+          NEXUS_USER: $(nexusUser)
+          NEXUS_TOKEN: $(nexusToken)
+          REPORT_DIR: $(reportDir)
+          IMAGE_REPOSITORY: ${{ parameters.imageRepository }}
+
+      - task: PublishPipelineArtifact@1
+        displayName: Publish scan report
+        condition: and(always(), ne(variables['depScanRc'], ''))
+        inputs:
+          targetPath: '$(reportDir)'
+          artifact: DependencyScanReport
+
+      # 3. Gate: any High/Critical, or a scan that could not run, stops the pipeline
+      - bash: |
+          if [[ "$SCAN_RC" != "0" ]]; then
+            echo "##vso[task.logissue type=error]Dependency scan failed to run or produced no data"
+            cat "$REPORT_DIR/dependency-scan.err" 2>/dev/null || true
+            exit 1
+          fi
+          if [[ "$COUNT" -gt 0 ]]; then
+            echo "##vso[task.logissue type=error]${COUNT} High/Critical vulnerable dependencies. Nothing will be pushed."
+            jq -r '.projects[]? | .path as $p | .frameworks[]?
+                   | (.topLevelPackages[]?, .transitivePackages[]?)
+                   | select(.vulnerabilities != null) | . as $pkg
+                   | .vulnerabilities[] | select(.severity=="High" or .severity=="Critical")
+                   | "\(.severity)\t\($pkg.id) \($pkg.resolvedVersion)\t\(.advisoryurl)\t\($p)"' \
+              "$REPORT_DIR/dependency-scan.json" | sort -u
+            exit 1
+          fi
+          echo "Dependency scan passed"
+        displayName: Apply dependency scan result
+        condition: and(always(), ne(variables['depScanRc'], ''))
+        env:
+          SCAN_RC: $(depScanRc)
+          COUNT: $(highCriticalCount)
+          REPORT_DIR: $(reportDir)
+
+      # 4. Pack and push, only reached when the gate passed
+      - ${{ if gt(length(parameters.packProjects), 0) }}:
+        - bash: |
+            set -Eeuo pipefail
+            : "${NUGET_PUSH_URL:?}" "${NUGET_API_KEY:?}"
+            out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
+            version="${VERSION_PREFIX}.${BUILD_BUILDID}"
+
+            cd "$APP_DIR"
+            for proj in $PACK_PROJECTS; do
+              dotnet pack "$proj" --configuration Release --no-restore \
+                -p:PackageVersion="$version" --output "$out"
+            done
+
+            shopt -s nullglob
+            pkgs=("$out"/*.nupkg)
+            [[ ${#pkgs[@]} -gt 0 ]] || { echo "##vso[task.logissue type=error]No .nupkg produced"; exit 1; }
+
+            for pkg in "${pkgs[@]}"; do
+              dotnet nuget push "$pkg" --source "$NUGET_PUSH_URL" \
+                --api-key "$NUGET_API_KEY" --skip-duplicate
+            done
+            echo "Pushed ${#pkgs[@]} package(s), version ${version}"
+          displayName: Pack and push to Nexus NuGet
+          env:
+            APP_DIR: $(appDir)
+            NUGET_PUSH_URL: $(nugetPushUrl)
+            NUGET_API_KEY: $(nugetApiKey)
+            PACK_PROJECTS: ${{ join(' ', parameters.packProjects) }}
+            VERSION_PREFIX: ${{ parameters.versionPrefix }}

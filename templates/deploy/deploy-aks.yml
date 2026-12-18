@@ -1,0 +1,50 @@
+# .azure/templates/deploy/deploy-aks.yml
+parameters:
+  - name: environment
+    type: string
+  - name: aksServiceConnection
+    type: string
+  - name: aksNamespace
+    type: string
+  - name: imageName
+    type: string
+  - name: imageTag
+    type: string
+  - name: dockerRegistry
+    type: string
+  - name: helmReleaseName
+    type: string
+  - name: serviceAccountName
+    type: string
+    default: 'banking-api'
+
+jobs:
+  - deployment: DeployAKS
+    displayName: 'Deploy to AKS (${{ parameters.environment }})'
+    environment: ${{ parameters.environment }}
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - checkout: self
+
+            - task: HelmDeploy@0
+              displayName: 'Helm Upgrade/Install'
+              inputs:
+                connectionType: 'Kubernetes Service Connection'
+                kubernetesServiceEndpoint: ${{ parameters.aksServiceConnection }}
+                namespace: ${{ parameters.aksNamespace }}
+                command: 'upgrade'
+                chartType: 'FilePath'
+                chartPath: '$(Build.SourcesDirectory)/helm/banking-api'
+                releaseName: ${{ parameters.helmReleaseName }}
+                valueFile: '$(Build.SourcesDirectory)/helm/banking-api/values-${{ parameters.environment }}.yaml'
+                overrideValues: |
+                  image.repository=${{ parameters.dockerRegistry }}/${{ parameters.imageName }}
+                  image.tag=${{ parameters.imageTag }}
+                  environment=${{ parameters.environment }}
+                  serviceAccount.create=true
+                  serviceAccount.name=${{ parameters.serviceAccountName }}
+                install: true
+                waitForExecution: true
+                arguments: '--create-namespace --atomic --timeout 5m'

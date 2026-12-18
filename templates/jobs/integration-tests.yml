@@ -1,0 +1,51 @@
+parameters:
+  - name: dotnetVersion
+    type: string
+    default: '8.0.x'
+  - name: buildConfiguration
+    type: string
+    default: Release
+  - name: testProjects
+    type: string
+    default: '**/*IntegrationTests.csproj'
+
+jobs:
+  - job: IntegrationTests
+    displayName: Integration tests
+    
+    steps:
+      - checkout: none
+
+      - task: UseDotNet@2
+        displayName: Install .NET SDK
+        inputs:
+          packageType: sdk
+          version: ${{ parameters.dotnetVersion }}
+
+      - task: DotNetCoreCLI@2
+        displayName: Restore integration test dependencies
+        inputs:
+          command: restore
+          projects: ${{ parameters.testProjects }}
+
+      - bash: |
+         mkdir -p "$(Agent.TempDirectory)/IntegrationTestResults"
+        displayName: Prepare test results directory
+
+      - task: DotNetCoreCLI@2
+        displayName: Run integration tests
+        inputs:
+          command: test
+          projects: ${{ parameters.testProjects }}
+          arguments: >-
+            --configuration ${{ parameters.buildConfiguration }}
+            --no-restore
+            --logger "trx;LogFileName=integration-tests.trx"
+            --results-directory "$(Agent.TempDirectory)/IntegrationTestResults"
+
+      - task: PublishPipelineArtifact@1
+        displayName: Publish integration test results
+        condition: always()
+        inputs:
+          targetPath: '$(Agent.TempDirectory)/IntegrationTestResults'
+          artifact: IntegrationTestResults

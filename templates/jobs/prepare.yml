@@ -1,0 +1,102 @@
+#https://learn.microsoft.com/en-us/azure/devops/pipelines
+parameters:
+  - name: hvcUrl
+    type: string
+  - name: hvcMethod
+    type: string
+    default: approle
+  - name: hvcPath
+    type: string
+  - name: hvcCaCert
+    type: string
+    default: ''
+  - name: hvcRoleId
+    type: string
+  - name: hvcSecretId
+    type: string
+
+
+jobs:
+  - job: GetSecrets
+    displayName: Get secrets from Vault    
+    steps:
+      - bash: |
+          set -euo pipefail
+          echo "Connecting to HashiCorp Vault at ${HVC_URL} using method ${HVC_METHOD} and path ${HVC_PATH}"
+
+          command -v jq >/dev/null || { echo "##vso[task.logissue type=error]jq is required on the agent"; exit 1; }
+
+          CURL=(curl --silent --show-error --fail --max-time 30)
+
+          # ---- 0. Write the CA cert string to a temp file ----
+          if [[ -n "${CA_CERT:-}" ]]; then
+            CA_FILE="$(mktemp)"
+            trap 'rm -f "$CA_FILE"' EXIT
+            # printf %b turns literal "\n" into real newlines if the variable was saved on one line
+            printf '%b\n' "$CA_CERT" > "$CA_FILE"
+            grep -q "BEGIN CERTIFICATE" "$CA_FILE" || { echo "##vso[task.logissue type=error]CA_CERT does not look like a PEM certificate"; exit 1; }
+            CURL+=(--cacert "$CA_FILE")
+          fi
+
+          # ---- 1. Authenticate ----
+          case "$HVC_METHOD" in
+            approle)
+              payload=$(jq -n --arg r "$VAULT_ROLE_ID" --arg s "$VAULT_SECRET_ID" \
+                        '{role_id:$r, secret_id:$s}')
+              VAULT_TOKEN=$("${CURL[@]}" --request POST --data "$payload" \
+                        "${HVC_URL}/v1/auth/approle/login" | jq -r '.auth.client_token')
+              ;;
+            userpass)
+              payload=$(jq -n --arg p "$VAULT_PASSWORD" '{password:$p}')
+              VAULT_TOKEN=$("${CURL[@]}" --request POST --data "$payload" \
+                        "${HVC_URL}/v1/auth/userpass/login/${VAULT_USERNAME}" | jq -r '.auth.client_token')
+              ;;
+            token)
+              : "${VAULT_TOKEN:?VAULT_TOKEN must be set for token auth}"
+              ;;
+            *)
+              echo "##vso[task.logissue type=error]Unsupported hvcMethod: $HVC_METHOD"; exit 1 ;;
+          esac
+
+          [[ -z "${VAULT_TOKEN:-}" || "$VAULT_TOKEN" == "null" ]] && { echo "##vso[task.logissue type=error]Vault login failed"; exit 1; }
+          echo "##vso[task.setsecret]$VAULT_TOKEN"
+
+          # ---- 2. Read secrets ----
+          resp=$("${CURL[@]}" --header "X-Vault-Token: $VAULT_TOKEN" "${HVC_URL}/v1/${HVC_PATH}")
+          data=$(jq -c 'if (.data.data and .data.metadata) then .data.data else .data end' <<<"$resp")
+
+          # ---- 3. Export each key as a masked pipeline variable ----
+          count=0
+          while IFS= read -r key; do
+            value=$(jq -r --arg k "$key" '.[$k] | tostring' <<<"$data")
+            name=$(printf '%s' "$key" | tr -c 'A-Za-z0-9_' '_' | tr '[:lower:]' '[:upper:]')
+
+            value=${value//'%'/'%25'}
+            value=${value//$'\r'/'%0D'}
+            value=${value//$'\n'/'%0A'}
+            printf '%s=%s\n' "$name" "$value" >> .azure_env.sh
+            source .azure_env.sh
+
+            echo "##vso[task.setsecret]$value"
+          # echo "##vso[task.setvariable variable=${name};issecret=true]$value"
+            echo "##vso[task.setvariable variable=${name};issecret=true;isOutput=true]$value"
+            echo "Exported secret -> $name"
+            count=$((count+1))
+          done < <(jq -r 'keys[]' <<<"$data")
+
+          echo "Loaded $count secret(s)"
+
+          # ---- 4. Revoke the short-lived token ----
+          "${CURL[@]}" --request POST --header "X-Vault-Token: $VAULT_TOKEN" \
+            "${HVC_URL}/v1/auth/token/revoke-self" >/dev/null || true
+        name: vault # is vary important for variable drilling
+        displayName: Fetch secrets from HashiCorp Vault
+        env:
+          HVC_URL: ${{ parameters.hvcUrl }}
+          HVC_METHOD: ${{ parameters.hvcMethod }}
+          HVC_PATH: ${{ parameters.hvcPath }}
+          CA_CERT: ${{ parameters.hvcCaCert }}
+          VAULT_ROLE_ID: ${{ parameters.hvcRoleId }}
+          VAULT_SECRET_ID: ${{ parameters.hvcSecretId }}
+      # HVC_ROLE_ID: $(HVC_ROLE_ID)
+      # HVC_SECRET_ID: $(HVC_SECRET_ID)

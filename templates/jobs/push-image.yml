@@ -1,0 +1,42 @@
+parameters:
+  - name: containerRegistryServiceConnection
+    type: string
+  - name: nexusRegistry
+    type: string
+  - name: imageRepository
+    type: string
+  - name: imageTag
+    type: string
+
+jobs:
+  - job: PushImage
+    displayName: Push scanned image to Nexus
+    steps:
+      - checkout: none
+
+      - task: DownloadPipelineArtifact@2
+        displayName: Download scanned image archive
+        inputs:
+          artifact: container-image
+          path: '$(Pipeline.Workspace)/container-image'
+
+      - bash: |
+          set -euo pipefail
+          docker load --input "$(Pipeline.Workspace)/container-image/image.tar"
+        displayName: Load scanned image archive
+
+      - task: Docker@2
+        displayName: Authenticate to Nexus
+        inputs:
+          command: login
+          containerRegistry: ${{ parameters.containerRegistryServiceConnection }}
+
+      - bash: |
+          set -euo pipefail
+          image="$(NEXUS_REGISTRY)/$(IMAGE_REPOSITORY):$(IMAGE_TAG)"
+          docker push "$image"
+        displayName: Push image
+        env:
+          NEXUS_REGISTRY: ${{ parameters.nexusRegistry }}
+          IMAGE_REPOSITORY: ${{ parameters.imageRepository }}
+          IMAGE_TAG: ${{ parameters.imageTag }}

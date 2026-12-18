@@ -1,0 +1,32 @@
+# .azure/templates/deploy/deploy-containerapps.yml
+parameters:
+  - name: environment
+    type: string
+  - name: containerAppName
+    type: string
+  - name: resourceGroup
+    type: string
+  - name: azureSubscription
+    type: string
+  - name: imageName
+    type: string
+  - name: imageTag
+    type: string
+  - name: dockerRegistry
+    type: string
+
+jobs:
+  - deployment: DeployContainerApps
+    displayName: 'Deploy to Container Apps (${{ parameters.environment }})'
+    environment: ${{ parameters.environment }}
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - task: AzureContainerApps@1
+              displayName: 'Deploy to Azure Container Apps'
+              inputs:
+                azureSubscription: ${{ parameters.azureSubscription }}
+                containerAppName: ${{ parameters.containerAppName }}
+                resourceGroup: ${{ parameters.resourceGroup }}
+                imageToDeploy: ${{ parameters.dockerRegistry }}/${{ parameters.imageName }}:${{ parameters.imageTag }}

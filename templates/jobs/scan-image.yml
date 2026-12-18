@@ -1,0 +1,152 @@
+parameters:
+  - name: imageRepository
+    type: string
+  - name: imageTag
+    type: string
+  - name: severity
+    type: string
+    default: HIGH,CRITICAL
+
+jobs:
+  - job: ScanImage
+    displayName: Scan container image
+    variables:
+      imageDigest:      $[ stageDependencies.BuildImage.BuildImage.outputs['pushImage.imageDigest'] ]
+      nexusRegistry:    $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_REGISTRY'] ]
+      nexusUser:        $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_USER'] ]
+      nexusToken:       $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_TOKEN'] ]
+      nexusUrl:         $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_URL'] ]
+      nexusReportsRepo: $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_REPORTS_REPO'] ]
+      splunkUrl:        $[ stageDependencies.Prepare.prepareJob.outputs['vault.SPLUNK_URL'] ]
+      splunkToken:      $[ stageDependencies.Prepare.prepareJob.outputs['vault.SPLUNK_HEC_TOKEN'] ]
+      reportDir:        $(Build.ArtifactStagingDirectory)/image-scan
+    steps:
+      - checkout: none
+
+      # 1. Scan the pushed image straight from Nexus (no tar, no docker daemon needed)
+      - bash: |
+          set -Eeuo pipefail
+          command -v trivy >/dev/null 2>&1 || { echo "##vso[task.logissue type=error]trivy missing from agent image"; exit 1; }
+          [[ -n "${IMAGE_DIGEST:-}" ]] || { echo "##vso[task.logissue type=error]No image digest from BuildImage. Check dependsOn and output names."; exit 1; }
+
+          mkdir -p "$REPORT_DIR"
+          export TRIVY_USERNAME="$NEXUS_USER"
+          export TRIVY_PASSWORD="$NEXUS_TOKEN"
+          export TRIVY_NO_PROGRESS=true
+
+          # --exit-code 0: the gate step decides, so the reports are always produced
+          set +e
+          trivy image \
+            --image-src remote \
+            --severity "$SEVERITY" \
+            --ignore-unfixed \
+            --exit-code 0 \
+            --format json \
+            --output "$REPORT_DIR/image-scan.json" \
+            "$IMAGE_DIGEST"
+          rc=$?
+          set -e
+
+          if [[ $rc -eq 0 && -s "$REPORT_DIR/image-scan.json" ]]; then
+            trivy convert --format sarif --output "$REPORT_DIR/image-scan.sarif" "$REPORT_DIR/image-scan.json" || true
+          fi
+          echo "##vso[task.setvariable variable=trivyRc]${rc}"
+        displayName: Run Trivy image scan
+        env:
+          IMAGE_DIGEST: $(imageDigest)
+          SEVERITY: ${{ parameters.severity }}
+          NEXUS_USER: $(nexusUser)
+          NEXUS_TOKEN: $(nexusToken)
+          REPORT_DIR: $(reportDir)
+
+      # 2. Manifest + Nexus audit copy (failure fails the job)
+      - bash: |
+          set -Eeuo pipefail
+          cd "$REPORT_DIR"
+          files=$(for f in $(ls -1 | grep -v '^manifest.json$'); do
+            jq -n --arg f "$f" --arg h "$(sha256sum "$f" | cut -d' ' -f1)" '{file:$f, sha256:$h}'
+          done | jq -s '.')
+          jq -n --arg build "$BUILD_BUILDID" --arg attempt "$SYSTEM_JOBATTEMPT" \
+                --arg image "$IMAGE_DIGEST" --arg rc "$TRIVY_RC" \
+                --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson files "$files" \
+            '{timestamp:$ts, build_id:$build, job_attempt:$attempt, image:$image,
+              trivy_exit_code:($rc|tonumber), files:$files}' > manifest.json
+
+          base="${NEXUS_URL%/}/repository/${NEXUS_REPORTS_REPO}/${IMAGE_REPOSITORY}/image-scan/${BUILD_BUILDID}-${SYSTEM_JOBATTEMPT}"
+          for f in "$REPORT_DIR"/*; do
+            printf 'user = "%s:%s"\n' "$NEXUS_USER" "$NEXUS_TOKEN" | \
+              curl --silent --show-error --fail --max-time 60 --config - \
+                   --upload-file "$f" "${base}/$(basename "$f")"
+            echo "Uploaded $(basename "$f")"
+          done
+        displayName: Create manifest and upload to Nexus
+        condition: and(always(), ne(variables['trivyRc'], ''))
+        env:
+          REPORT_DIR: $(reportDir)
+          IMAGE_DIGEST: $(imageDigest)
+          TRIVY_RC: $(trivyRc)
+          NEXUS_URL: $(nexusUrl)
+          NEXUS_REPORTS_REPO: $(nexusReportsRepo)
+          NEXUS_USER: $(nexusUser)
+          NEXUS_TOKEN: $(nexusToken)
+          IMAGE_REPOSITORY: ${{ parameters.imageRepository }}
+
+      # 3. Splunk (failure only warns)
+      - bash: |
+          set -Eeuo pipefail
+          report="$REPORT_DIR/image-scan.json"
+          [[ -f "$report" ]] || { echo "##vso[task.logissue type=warning]No report to send"; exit 0; }
+          payload="$(mktemp)"; trap 'rm -f "$payload"' EXIT
+
+          jq -c --arg build "$BUILD_BUILDID" --arg repo "$IMAGE_REPOSITORY" --arg tag "$IMAGE_TAG" --arg img "$IMAGE_DIGEST" '
+            [.Results[]?.Vulnerabilities[]?] as $v |
+            {time: now, sourcetype:"azdo:imagescan",
+             event:{type:"summary", build:$build, repo:$repo, tag:$tag, image:$img,
+                    critical:([$v[]|select(.Severity=="CRITICAL")]|length),
+                    high:    ([$v[]|select(.Severity=="HIGH")]|length)}}' "$report" >> "$payload"
+
+          jq -c --arg build "$BUILD_BUILDID" --arg repo "$IMAGE_REPOSITORY" '
+            .Results[]? | .Target as $t | .Vulnerabilities[]? |
+            {time: now, sourcetype:"azdo:imagescan",
+             event:{type:"finding", build:$build, repo:$repo, target:$t, cve:.VulnerabilityID,
+                    package:.PkgName, installed:.InstalledVersion, fixed:(.FixedVersion // null),
+                    severity:.Severity}}' "$report" >> "$payload"
+
+          printf 'header = "Authorization: Splunk %s"\n' "$SPLUNK_HEC_TOKEN" | \
+            curl --silent --show-error --fail --max-time 30 --config - \
+                 --data-binary @"$payload" "${SPLUNK_URL%/}/services/collector/event" \
+            && echo "Sent results to Splunk" \
+            || echo "##vso[task.logissue type=warning]Splunk upload failed"
+        displayName: Send results to Splunk
+        condition: and(always(), ne(variables['trivyRc'], ''))
+        env:
+          SPLUNK_URL: $(splunkUrl)
+          SPLUNK_HEC_TOKEN: $(splunkToken)
+          REPORT_DIR: $(reportDir)
+          IMAGE_DIGEST: $(imageDigest)
+          IMAGE_REPOSITORY: ${{ parameters.imageRepository }}
+          IMAGE_TAG: ${{ parameters.imageTag }}
+
+      - task: PublishPipelineArtifact@1
+        displayName: Publish image scan report
+        condition: and(always(), ne(variables['trivyRc'], ''))
+        inputs:
+          targetPath: '$(reportDir)'
+          artifact: ImageScanReport
+
+      # 4. Gate
+      - bash: |
+          if [[ "$TRIVY_RC" != "0" ]]; then
+            echo "##vso[task.logissue type=error]Trivy failed to run (exit $TRIVY_RC)"; exit 1
+          fi
+          count=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$REPORT_DIR/image-scan.json")
+          if [[ "$count" -gt 0 ]]; then
+            echo "##vso[task.logissue type=error]${count} fixable ${SEVERITY} vulnerabilities found"; exit 1
+          fi
+          echo "Image scan passed"
+        displayName: Apply image scan result
+        condition: and(always(), ne(variables['trivyRc'], ''))
+        env:
+          TRIVY_RC: $(trivyRc)
+          REPORT_DIR: $(reportDir)
+          SEVERITY: ${{ parameters.severity }}

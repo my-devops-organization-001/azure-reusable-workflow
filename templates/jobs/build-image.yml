@@ -1,0 +1,60 @@
+parameters:
+  - name: imageRepository
+    type: string
+  - name: imageTag
+    type: string
+  - name: dockerfile
+    type: string
+    default: Dockerfile            # relative to the cloned repo
+  - name: buildContext
+    type: string
+    default: .                     # relative to the cloned repo
+
+jobs:
+  - job: BuildImage
+    displayName: Build and push container image
+    variables:
+      repoWorkingDir: $[ stageDependencies.Checkout.checkoutJob.outputs['checkoutRepo.clonePath'] ]
+      nexusRegistry:  $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_REGISTRY'] ]
+      nexusUser:      $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_USER'] ]
+      nexusToken:     $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_TOKEN'] ]
+    steps:
+      - checkout: none
+
+      - bash: |
+          set -Eeuo pipefail
+
+          # Private docker config: credentials never touch ~/.docker and are removed on exit
+       
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'docker logout "$NEXUS_REGISTRY" >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG"' EXIT
+
+          printf '%s' "$NEXUS_TOKEN" | docker login "$NEXUS_REGISTRY" \
+            --username "$NEXUS_USER" --password-stdin
+
+          image="${NEXUS_REGISTRY}/${IMAGE_REPOSITORY}:${IMAGE_TAG}"
+
+          cd "$CODE_REPO"
+          docker build --pull \
+            --tag "$image" \
+            --file "$DOCKERFILE" \
+            "$BUILD_CONTEXT"
+
+          docker push "$image"
+
+          # Record the immutable digest for later stages (scan, deploy)
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "$image")"
+          echo "Pushed: $digest"
+          echo "##vso[task.setvariable variable=imageRef;isOutput=true]$image"
+          echo "##vso[task.setvariable variable=imageDigest;isOutput=true]$digest"
+        name: pushImage
+        displayName: Build and push image to Nexus
+        env:
+          NEXUS_REGISTRY: $(nexusRegistry)
+          NEXUS_USER: $(nexusUser)
+          NEXUS_TOKEN: $(nexusToken)
+          IMAGE_REPOSITORY: ${{ parameters.imageRepository }}
+          IMAGE_TAG: ${{ parameters.imageTag }}
+          CODE_REPO: $(repoWorkingDir)
+          DOCKERFILE: ${{ parameters.dockerfile }}
+          BUILD_CONTEXT: ${{ parameters.buildContext }}

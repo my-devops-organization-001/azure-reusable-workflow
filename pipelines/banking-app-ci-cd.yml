@@ -1,0 +1,99 @@
+# .azure/pipelines/banking-app-ci-cd.yml
+name: Banking-App-$(Date:yyyyMMdd)$(Rev:.r)
+
+parameters:
+  - name: deployProduction
+    displayName: Deploy to production
+    type: boolean
+    default: false
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+
+variables:
+  - group: banking-app-common          # Variable Group (optional)
+  - name: dotnetVersion
+    value: '8.0.x'
+  - name: buildConfiguration
+    value: 'Release'
+  - name: dockerRegistry
+    value: 'youracr.azurecr.io'
+  - name: imageName
+    value: 'banking-api'
+  - name: imageTag
+    value: '$(Build.BuildId)'
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+  # ======================
+  # CI Stage
+  # ======================
+  - stage: CI
+    displayName: 'Continuous Integration'
+    jobs:
+      - template: ../templates/jobs/unit-tests.yml
+        parameters:
+          dotnetVersion: $(dotnetVersion)
+          buildConfiguration: $(buildConfiguration)
+
+      - template: ../templates/jobs/integration-tests.yml
+        parameters:
+          dotnetVersion: $(dotnetVersion)
+          buildConfiguration: $(buildConfiguration)
+
+      - template: ../templates/jobs/build.yml
+        parameters:
+          dotnetVersion: $(dotnetVersion)
+          buildConfiguration: $(buildConfiguration)
+          dependsOn: [UnitTests, IntegrationTests]
+
+      - template: ../templates/jobs/security-scan.yml
+        parameters:
+          dotnetVersion: $(dotnetVersion)
+          dependsOn: Build
+
+      - template: ../templates/jobs/package-artifacts.yml
+        parameters:
+          containerRegistryServiceConnection: 'banking-acr-service-connection'
+          imageName: $(imageName)
+          imageTag: $(imageTag)
+          dependsOn: [Build, SecurityScan]
+
+      - template: ../templates/jobs/publish-reports.yml
+        parameters:
+          dependsOn: [UnitTests, IntegrationTests, SecurityScan]
+
+  # ======================
+  # CD - Staging
+  # ======================
+  - ${{ if eq(parameters.deployProduction, false) }}:
+    - template: ../templates/deploy/stages/deploy-staging.yml
+      parameters:
+        imageName: $(imageName)
+        imageTag: $(imageTag)
+        dockerRegistry: $(dockerRegistry)
+        aksServiceConnection: 'AKS-Staging-Connection'
+        dependsOn: CI
+
+  # ======================
+  # CD - Production
+  # ======================
+  - ${{ if eq(parameters.deployProduction, true) }}:
+    - template: ../templates/deploy/stages/deploy-production.yml
+      parameters:
+        imageName: $(imageName)
+        imageTag: $(imageTag)
+        dockerRegistry: $(dockerRegistry)
+        aksServiceConnection: 'AKS-Production-Connection'
+        dependsOn: Deploy_Staging

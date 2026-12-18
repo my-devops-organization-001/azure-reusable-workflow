@@ -1,0 +1,99 @@
+# variables workflow
+# From parameters ---> environment variables ---> bash script
+# Stage dependency variable -----> variable ---> env
+#checkout: self always means the repo that contains the pipeline YAML in our own case the pipeline code and the application code are not in the same repo so we need to checkout the application repo using git clone command in a bash script
+# note Every job gets its own workspace and starts fresh:
+# use ref variable Syntax: $[ stageDependencies.<StageName>.<JobName>.outputs['<StepName>.<VariableName>'] ]
+parameters:
+  - name: commit
+    type: string
+    default: ''
+  - name: shallow
+    type: boolean
+    default: true
+  - name: targetDir
+    type: string
+    default: '$(Agent.WorkFolder)'
+
+jobs:
+  - job: checkoutJob
+    workspace: { clean: none }
+    displayName: Checkout source
+    variables:
+      vaultRepoUrl: $[ stageDependencies.Prepare.GetSecrets.outputs['vault.REPO_URL'] ]
+      vaultRepoBranch: $[ stageDependencies.Prepare.GetSecrets.outputs['vault.REPO_BRANCH'] ]
+      vaultRepoToken:  $[ stageDependencies.Prepare.GetSecrets.outputs['vault.REPO_TOKEN'] ]
+    steps:
+      - bash: |
+          set -Eeuo pipefail
+           # read https://learn.microsoft.com/en-us/azure/devops/repos/git/set-up-credential-managers?view=azure-devops
+          : "${REPO_URL:?REPO_URL is required}"        
+          # https://dev.azure.com/{org}/{project}/_git/{repo}  (NO token inside)
+          : "${REPO_TOKEN:?REPO_TOKEN is required}"    # read-only PAT (or System.AccessToken)
+          BRANCH="${BRANCH:-main}"
+          COMMIT="${COMMIT:-}"
+          SHALLOW="${SHALLOW:-true}"
+          TARGET_DIR="${TARGET_DIR:-$PWD/src}"
+          AUTH_TYPE="${AUTH_TYPE:-pat}"                # pat | bearer
+
+          # Refuse URLs that already embed credentials
+          if [[ "$REPO_URL" == *"@"* ]]; then
+            echo "##vso[task.logissue type=error]REPO_URL must not contain credentials."; exit 1
+          fi
+
+          # Build the auth header and mask it in the logs
+          if [[ "$AUTH_TYPE" == "bearer" ]]; then
+            AUTH_HEADER="Authorization: Bearer ${REPO_TOKEN}"
+          else
+            B64=$(printf ':%s' "$REPO_TOKEN" | base64 | tr -d '\n')
+            AUTH_HEADER="Authorization: Basic ${B64}"
+            echo "##vso[task.setsecret]${B64}"
+          fi
+          echo "##vso[task.setsecret]${REPO_TOKEN}"
+
+          # Pass the header through git's environment config (git >= 2.31)
+          # so it never appears in the process list (ps) or in .git/config
+          # git read this vars when cloning or fetching, and uses them for the HTTP request.
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.extraheader"
+          export GIT_CONFIG_VALUE_0="$AUTH_HEADER"
+          export GIT_TERMINAL_PROMPT=0                 # fail fast instead of hanging on a prompt
+
+          # Optional: custom CA for a self-hosted Azure DevOps Server
+          if [[ -n "${CA_CERT_FILE:-}" ]]; then export GIT_SSL_CAINFO="$CA_CERT_FILE"; fi
+
+          # Clean target (guard against deleting something dangerous)
+          case "$TARGET_DIR" in ""|"/"|"$HOME") echo "Unsafe TARGET_DIR"; exit 1;; esac
+          rm -rf -- "$TARGET_DIR"
+
+          clone_args=(--no-tags --single-branch --branch "$BRANCH")
+          if [[ "$SHALLOW" == "true" && -z "$COMMIT" ]]; then clone_args+=(--depth 1); fi
+
+          echo "Cloning ${REPO_URL} (branch: ${BRANCH})"
+          git clone "${clone_args[@]}" "$REPO_URL" "$TARGET_DIR"
+
+          cd "$TARGET_DIR"
+          if [[ -n "$COMMIT" ]]; then
+            git checkout --detach "$COMMIT"
+          fi
+
+          HEAD_SHA=$(git rev-parse HEAD)
+          echo "Checked out commit: ${HEAD_SHA}"
+          echo "##vso[task.setvariable variable=checkedOutCommit]${HEAD_SHA}"
+
+          # Defense in depth: confirm no credentials were persisted
+          if git config --get-regexp 'http\..*extraheader' >/dev/null 2>&1; then
+            echo "##vso[task.logissue type=warning]An auth header is stored in .git/config"
+          fi
+          echo "##vso[task.setvariable variable=checkedOutCommit]${HEAD_SHA}"
+          echo "##vso[task.setvariable variable=clonePath isOutput=true]${TARGET_DIR}"
+        displayName: Clone remote repository
+        name: checkoutRepo
+        env:
+          REPO_URL: $(vaultRepoUrl)
+          BRANCH: $(vaultRepoBranch)
+          REPO_TOKEN: $(vaultRepoToken)
+          AUTH_TYPE: pat
+          COMMIT: ${{ parameters.commit }}
+          SHALLOW: ${{ parameters.shallow }}
+          TARGET_DIR: ${{ parameters.targetDir }}

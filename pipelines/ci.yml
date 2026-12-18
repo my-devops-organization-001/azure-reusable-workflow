@@ -1,0 +1,191 @@
+# Triggers on pushes to the pipeline repo. See the note below for app-repo pushes.
+trigger:
+  branches:
+    include:
+      - 'staging'
+
+pool:
+  name: linux-dev
+  demands:
+    - Agent.Name -equals kcl-agent-01      # one agent = one shared workspace, clone once
+
+variables:
+  - group: application-name-pipeline-secrets   # VAULT_URL, VAULT_METHOD, VAULT_PATH, VAULT_ROLE_ID, VAULT_SECRET_ID, VAULT_CA_CERT
+  - name: COMMIT
+    value: ''                                  # optional SHA, overrides the Vault branch
+  - name: buildConfiguration
+    value: 'Release'
+  - name: imageRepository
+    value: 'application-name'
+  - name: imageTag
+    value: '$(Build.BuildId)'
+  - name: sastConfigPath
+    value: '.semgrep.yml'                      # relative to the cloned app repo
+  - name: zapScannerImage
+    value: ''                                  # empty = pinned default inside dast.yml
+  # Set a RUN_* value to 'false' to skip that stage.
+  - name: RUN_CHECKOUT
+    value: 'true'
+  - name: RUN_DEPENDENCY_SCAN
+    value: 'true'
+  - name: RUN_BUILD
+    value: 'true'
+  - name: RUN_LINT
+    value: 'true'
+  - name: RUN_UNIT_TESTS
+    value: 'true'
+  - name: RUN_INTEGRATION_TESTS
+    value: 'true'
+  - name: RUN_E2E_TESTS
+    value: 'true'
+  - name: RUN_SAST
+    value: 'true'
+  - name: RUN_BUILD_IMAGE
+    value: 'true'
+  - name: RUN_SCAN_IMAGE
+    value: 'true'
+  - name: RUN_DAST
+    value: 'true'
+  - name: RUN_PUSH_IMAGE
+    value: 'true'
+
+stages:
+  # ---------------------------------------------------------------- 1. secrets
+  - stage: Prepare
+    displayName: Get secrets from HashiCorp Vault
+    jobs:
+      - template: ../.azure/templates/jobs/prepare.yml     # job: prepareJob, step: vault
+        parameters:
+          hvcRoleId: $(VAULT_ROLE_ID)
+          hvcSecretId: $(VAULT_SECRET_ID)
+          hvcUrl: $(VAULT_URL)
+          hvcMethod: $(VAULT_METHOD)
+          hvcPath: $(VAULT_PATH)
+          hvcCaCert: $(VAULT_CA_CERT)
+
+  # ---------------------------------------------------------------- 2. clone once
+  - stage: Checkout
+    displayName: Checkout application source
+    dependsOn: Prepare
+    condition: and(succeeded(), eq(variables['RUN_CHECKOUT'], 'true'))
+    jobs:
+      - template: ../.azure/templates/jobs/checkout.yml    # job: checkoutJob, step: checkoutRepo
+        parameters:
+          commit: $(COMMIT)
+          shallow: false
+          targetDir: $(Pipeline.Workspace)/app
+
+  # ---------------------------------------------------------------- 3. dependencies
+  - stage: DependencyScan
+    displayName: Dependency scan
+    dependsOn: [Prepare, Checkout]
+    condition: and(not(canceled()), not(failed()), eq(variables['RUN_DEPENDENCY_SCAN'], 'true'))
+    jobs:
+      - template: ../.azure/templates/jobs/dependency-scan.yml
+        parameters:
+          imageRepository: $(imageRepository)
+          # packProjects: ['src/MyLib/MyLib.csproj']       # only if you publish NuGet libraries
+
+  - stage: Build
+    displayName: Restore from Nexus and compile
+    dependsOn: [Prepare, Checkout, DependencyScan]
+    condition: and(not(canceled()), not(failed()), eq(variables['RUN_BUILD'], 'true'))
+    jobs:
+      - template: ../.azure/templates/jobs/build.yml
+        parameters:
+          buildConfiguration: $(buildConfiguration)
+
+  # ---------------------------------------------------------------- 4. quality
+  - stage: Lint
+    displayName: Lint
+    dependsOn: [Prepare, Checkout, DependencyScan, Build]
+    condition: and(not(canceled()), not(failed()), eq(variables['RUN_LINT'], 'true'))
+    jobs:
+      - template: ../.azure/templates/jobs/lint.yml
+
+  - stage: UnitTests
+    displayName: Unit tests
+    dependsOn: [Prepare, Checkout, DependencyScan, Build, Lint]
+    condition: and(not(canceled()), not(failed()), eq(variables['RUN_UNIT_TESTS'], 'true'))
+    jobs:
+      - template: ../.azure/templates/jobs/unit-tests.yml
+        parameters:
+          buildConfiguration: $(buildConfiguration)
+
+  - stage: IntegrationTests
+    displayName: Integration tests
+    dependsOn: [Prepare, Checkout, DependencyScan, Build, Lint, UnitTests]
+    condition: and(not(canceled()), not(failed()), eq(variables['RUN_INTEGRATION_TESTS'], 'true'))
+    jobs:
+      - template: ../.azure/templates/jobs/integration-tests.yml
+        parameters:
+          buildConfiguration: $(buildConfiguration)
+
+  - stage: E2ETests
+    displayName: End-to-end tests
+    dependsOn: [Prepare, Checkout, DependencyScan, Build, Lint, UnitTests, IntegrationTests]
+    condition: and(not(canceled()), not(failed()), eq(variables['RUN_E2E_TESTS'], 'true'))
+    jobs:
+      - template: ../.azure/templates/jobs/e2e-tests.yml
+        parameters:
+          buildConfiguration: $(buildConfiguration)
+
+  # ---------------------------------------------------------------- 5. SAST
+  - stage: SAST
+    displayName: Static application security testing
+    dependsOn: [Prepare, Checkout, DependencyScan, Build, Lint, UnitTests, IntegrationTests, E2ETests]
+    condition: and(not(canceled()), not(failed()), eq(variables['RUN_SAST'], 'true'))
+    jobs:
+      - template: ../.azure/templates/jobs/sast.yml
+        parameters:
+          semgrepConfigPath: $(sastConfigPath)
+          imageRepository: $(imageRepository)
+          imageTag: $(imageTag)
+
+  # ---------------------------------------------------------------- 6. image: build -> scan -> DAST -> promote
+  - stage: BuildImage
+    displayName: Build and push candidate image
+    dependsOn: [Prepare, Checkout, DependencyScan, Build, Lint, UnitTests, IntegrationTests, E2ETests, SAST]
+    condition: and(not(canceled()), not(failed()), eq(variables['RUN_BUILD_IMAGE'], 'true'))
+    jobs:
+      - template: ../.azure/templates/jobs/build-image.yml  # job: BuildImage, step: pushImage
+        parameters:
+          imageRepository: $(imageRepository)
+          imageTag: $(imageTag)-candidate                   # final tag is only set after the gates pass
+
+  - stage: ScanImage
+    displayName: Scan container image
+    dependsOn: [Prepare, Checkout, SAST, BuildImage]
+    condition: and(not(canceled()), not(failed()), eq(variables['RUN_SCAN_IMAGE'], 'true'), eq(dependencies.BuildImage.result, 'Succeeded'))
+    jobs:
+      - template: ../.azure/templates/jobs/scan-image.yml
+        parameters:
+          imageRepository: $(imageRepository)
+          imageTag: $(imageTag)
+
+  - stage: DAST
+    displayName: Dynamic application security testing
+    dependsOn: [Prepare, Checkout, BuildImage, ScanImage]
+    condition: and(not(canceled()), not(failed()), eq(variables['RUN_DAST'], 'true'), eq(dependencies.BuildImage.result, 'Succeeded'))
+    jobs:
+      - template: ../.azure/templates/jobs/dast.yml
+        parameters:
+          scannerImage: $(zapScannerImage)
+          imageRepository: $(imageRepository)
+          imageTag: $(imageTag)
+
+  - stage: PushImage
+    displayName: Promote image to final tag
+    dependsOn: [Prepare, BuildImage, ScanImage, DAST]
+    condition: >-
+      and(not(canceled()), not(failed()),
+          eq(variables['RUN_PUSH_IMAGE'], 'true'),
+          ne(variables['Build.Reason'], 'PullRequest'),
+          eq(dependencies.BuildImage.result, 'Succeeded'),
+          in(dependencies.ScanImage.result, 'Succeeded', 'SucceededWithIssues'),
+          in(dependencies.DAST.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'))
+    jobs:
+      - template: ../.azure/templates/jobs/push-image.yml
+        parameters:
+          imageRepository: $(imageRepository)
+          imageTag: $(imageTag)

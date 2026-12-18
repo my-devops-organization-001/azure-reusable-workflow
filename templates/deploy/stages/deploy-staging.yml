@@ -1,0 +1,35 @@
+# .azure/templates/deploy/stages/deploy-staging.yml
+parameters:
+  - name: imageName
+    type: string
+  - name: imageTag
+    type: string
+  - name: dockerRegistry
+    type: string
+  - name: aksServiceConnection
+    type: string
+  - name: dependsOn
+    type: string
+    default: 'CI'
+
+stages:
+  - stage: Deploy_Staging
+    displayName: 'Deploy to Staging'
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: and(succeeded(), or(eq(variables['Build.SourceBranch'], 'refs/heads/develop'), eq(variables['Build.SourceBranch'], 'refs/heads/main')))
+    variables:
+      - group: banking-app-staging          # Environment-specific variables
+    jobs:
+      # Choose one deployment target (or keep multiple and control with conditions)
+
+      # Option A: Azure Kubernetes Service
+      - template: ../deploy-aks.yml
+        parameters:
+          environment: 'staging'
+          aksServiceConnection: ${{ parameters.aksServiceConnection }}
+          aksNamespace: 'banking-staging'
+          imageName: ${{ parameters.imageName }}
+          imageTag: ${{ parameters.imageTag }}
+          dockerRegistry: ${{ parameters.dockerRegistry }}
+          helmReleaseName: 'banking-api-staging'
+          serviceAccountName: 'banking-api-staging'

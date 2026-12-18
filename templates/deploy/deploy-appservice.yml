@@ -1,0 +1,29 @@
+# .azure/templates/deploy/deploy-appservice.yml
+parameters:
+  - name: environment
+    type: string
+  - name: appServiceName
+    type: string
+  - name: azureSubscription
+    type: string
+  - name: imageName
+    type: string
+  - name: imageTag
+    type: string
+  - name: dockerRegistry
+    type: string
+
+jobs:
+  - deployment: DeployAppService
+    displayName: 'Deploy to App Service (${{ parameters.environment }})'
+    environment: ${{ parameters.environment }}
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - task: AzureWebAppContainer@1
+              displayName: 'Deploy Container to App Service'
+              inputs:
+                azureSubscription: ${{ parameters.azureSubscription }}
+                appName: ${{ parameters.appServiceName }}
+                containers: ${{ parameters.dockerRegistry }}/${{ parameters.imageName }}:${{ parameters.imageTag }}

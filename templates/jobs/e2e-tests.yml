@@ -1,0 +1,50 @@
+parameters:
+  - name: dotnetVersion
+    type: string
+    default: '8.0.x'
+  - name: buildConfiguration
+    type: string
+    default: Release
+  - name: testProjects
+    type: string
+    default: '**/*E2ETests.csproj'
+
+jobs:
+  - job: E2ETests
+    displayName: End-to-end tests
+    steps:
+      - checkout: none
+
+
+      - task: UseDotNet@2
+        displayName: Install .NET SDK
+        inputs:
+          packageType: sdk
+          version: ${{ parameters.dotnetVersion }}
+
+      - task: DotNetCoreCLI@2
+        displayName: Restore end-to-end test dependencies
+        inputs:
+          command: restore
+          projects: ${{ parameters.testProjects }}
+
+      - bash: mkdir -p "$(Agent.TempDirectory)/E2ETestResults"
+        displayName: Prepare test results directory
+
+      - task: DotNetCoreCLI@2
+        displayName: Run end-to-end tests
+        inputs:
+          command: test
+          projects: ${{ parameters.testProjects }}
+          arguments: >-
+            --configuration ${{ parameters.buildConfiguration }}
+            --no-restore
+            --logger "trx;LogFileName=e2e-tests.trx"
+            --results-directory "$(Agent.TempDirectory)/E2ETestResults"
+
+      - task: PublishPipelineArtifact@1
+        displayName: Publish end-to-end test results
+        condition: always()
+        inputs:
+          targetPath: '$(Agent.TempDirectory)/E2ETestResults'
+          artifact: E2ETestResults

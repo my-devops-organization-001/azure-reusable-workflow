@@ -144,4 +144,4 @@ For Azure DevOps secret-variable guidance, see
 For Vault operations, see the
 [HashiCorp Vault documentation](https://developer.hashicorp.com/vault/docs).
 
-![Uploaded test result to xenus]("nexus.png")
+![Uploaded test result to xenus](nexus.png)

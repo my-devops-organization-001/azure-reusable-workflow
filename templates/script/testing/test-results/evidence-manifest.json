@@ -1,0 +1,12 @@
+{
+    "missingEvidence": [
+        "quality-gate-summary.json"
+    ],
+    "files": [
+        {
+            "path": "build-metadata.json",
+            "size": 391,
+            "sha256": "3def91aa35745222f3b91d645c9f6d8af35be8280ce530403864866e9f4457b7"
+        }
+    ]
+}

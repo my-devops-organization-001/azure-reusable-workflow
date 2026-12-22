@@ -1,0 +1,15 @@
+{
+    "application": "1797923987-app",
+    "pipelineId": "1797923987",
+    "buildId": "1797923987",
+    "buildNumber": null,
+    "jobId": "1797923987",
+    "jobAttempt": "1",
+    "sourceBranch": null,
+    "commit": null,
+    "repository": null,
+    "agentName": null,
+    "agentOS": null,
+    "jobStatusBeforeUpload": null,
+    "timestamp": "2026-12-22T07:19:47.793560+00:00"
+}

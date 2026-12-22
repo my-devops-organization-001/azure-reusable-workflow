@@ -143,3 +143,5 @@ For Azure DevOps secret-variable guidance, see
 [Set secret variables](https://learn.microsoft.com/en-us/azure/devops/pipelines/process/set-secret-variables).
 For Vault operations, see the
 [HashiCorp Vault documentation](https://developer.hashicorp.com/vault/docs).
+
+![Uploaded test result to xenus]("nexus.png")

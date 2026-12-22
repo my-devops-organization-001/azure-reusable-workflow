@@ -1,63 +1,283 @@
-# .azure/templates/jobs/unit-tests.yml
 parameters:
+
   - name: dotnetVersion
     type: string
-    default: '8.0.x'
+    default: '10.0.x'
+
   - name: buildConfiguration
     type: string
     default: 'Release'
-  - name: testProjects
+
+  - name: testProject
     type: string
-    default: '**/*UnitTests.csproj'
+    default: './*.csproj'
+
+  - name: applicationName
+    type: string
+    default: 'application'
+
+  - name: coverageThreshold
+    type: number
+    default: 85
+
   - name: dependsOn
     type: object
     default: []
 
 jobs:
+
   - job: UnitTests
-    workspace: { clean: none }
-    displayName: 'Unit Tests'
+
+    displayName: 'Unit Tests and Coverage Quality Gate'
+
     dependsOn: ${{ parameters.dependsOn }}
+
+    timeoutInMinutes: 30
+
+    cancelTimeoutInMinutes: 5
+
+    workspace:
+      clean: all
+
+    # ======================================
+    # Pipeline variables
+    # ======================================
+
+    variables:
+      repoWorkingDir: $[ stageDependencies.Checkout.checkoutJob.outputs['checkoutRepo.clonePath'] ]
+      nexusRegistry: $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_REGISTRY'] ]
+
+      nexusUser: $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_USER'] ]
+
+      nexusToken: $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_TOKEN'] ]
+
+      nexusAuditUrl: $[ stageDependencies.Prepare.prepareJob.outputs['vault.NEXUS_AUDIT_URL'] ]
+
+      resultsDir: '$(Agent.TempDirectory)/UnitTestResults-$(Build.BuildId)-$(System.JobId)-$(System.JobAttempt)'
+     
+
+
     steps:
+
+      # ======================================
+      # 1. Checkout source code
+      # ======================================
+
       - checkout: none
-        clean: true
+        clean: false
+
+      # ======================================
+      # 2. Prepare test results directory
+      # ======================================
+
+      - bash: |
+          set -Eeuo pipefail
+          cd "${CODE_REPO}" # Solution direction
+          mkdir -p "$RESULTS_DIR"
+
+        displayName: 'Prepare Test Results Directory'
+
+        env:
+          RESULTS_DIR: $(resultsDir)
+          CODE_REPO: $(repoWorkingDir)
+
+      # ======================================
+      # 3. Install .NET SDK
+      # ======================================
 
       - task: UseDotNet@2
+
         displayName: 'Install .NET SDK'
+
         inputs:
           packageType: 'sdk'
           version: ${{ parameters.dotnetVersion }}
 
+      # ======================================
+      # 4. Validate execution environment
+      # ======================================
+
+      - bash: |
+          set -Eeuo pipefail
+
+          echo "Agent: $(Agent.Name)"
+          echo "OS: $(Agent.OS)"
+
+          dotnet --info
+          dotnet --list-sdks
+          dotnet --list-runtimes
+
+          python3 --version
+          bash --version
+
+        displayName: 'Verify Execution Environment'
+
+      # ======================================
+      # 5. Restore dependencies
+      # ======================================
+
       - task: DotNetCoreCLI@2
-        displayName: 'Restore'
+
+        displayName: 'Restore Test Dependencies'
+
         inputs:
           command: 'restore'
-          projects: '**/*.csproj'
+          projects: ${{ parameters.testProject }}
+
+      # ======================================
+      # 6. Build application and test project
+      # ======================================
 
       - task: DotNetCoreCLI@2
-        displayName: 'Build'
+
+        displayName: 'Build Test Project'
+
         inputs:
+
           command: 'build'
-          projects: '**/*.csproj'
-          arguments: '--configuration ${{ parameters.buildConfiguration }} --no-restore'
 
-      - bash: mkdir -p "$(Agent.TempDirectory)/UnitTestResults"
-        displayName: 'Prepare test results directory'
+          projects: ${{ parameters.testProject }}
 
-      - task: DotNetCoreCLI@2
-        displayName: 'Run Unit Tests'
-        inputs:
-          command: 'test'
-          projects: ${{ parameters.testProjects }}
           arguments: >-
             --configuration ${{ parameters.buildConfiguration }}
             --no-restore
-            --logger "trx;LogFileName=unit-tests.trx"
-            --results-directory "$(Agent.TempDirectory)/UnitTestResults"
 
-      - task: PublishPipelineArtifact@1
-        displayName: 'Publish unit test results'
-        condition: always()
+      # ======================================
+      # 7. Execute unit tests using Bash script
+      # ======================================
+
+      - task: Bash@3
+
+        name: executeTests
+
+        displayName: 'Execute Unit Tests'
+
         inputs:
-          targetPath: '$(Agent.TempDirectory)/UnitTestResults'
-          artifact: 'UnitTestResults'
+
+          targetType: 'filePath'
+
+          filePath: '../scripts/testing/run-unit-tests.sh'
+
+          workingDirectory: '$(Build.SourcesDirectory)'
+
+        env:
+
+          CODE_REPO: $(Build.SourcesDirectory)
+
+          TEST_PROJECT: ${{ parameters.testProject }}
+
+          BUILD_CONFIGURATION: ${{ parameters.buildConfiguration }}
+
+          RESULTS_DIR: $(resultsDir)
+
+      # ======================================
+      # 8. Enforce minimum code coverage
+      # ======================================
+
+      - task: PythonScript@0
+
+        name: coverageGate
+
+        displayName: 'Enforce Minimum ${{ parameters.coverageThreshold }}% Code Coverage'
+
+        condition: succeededOrFailed()
+
+        inputs:
+
+          scriptSource: 'filePath'
+
+          scriptPath: '../scripts/testing/check-coverage.py'
+
+          pythonInterpreter: 'python3'
+
+          workingDirectory: '$(Build.SourcesDirectory)'
+
+        env:
+
+          RESULTS_DIR: $(resultsDir)
+
+          APPLICATION_NAME: ${{ parameters.applicationName }}
+
+          COVERAGE_THRESHOLD: '${{ parameters.coverageThreshold }}'
+
+      # ======================================
+      # 9. Publish Azure DevOps test dashboard
+      # ======================================
+
+      - task: PublishTestResults@2
+
+        displayName: 'Publish Unit Test Report'
+
+        condition: succeededOrFailed()
+
+        inputs:
+
+          testResultsFormat: 'VSTest'
+
+          testResultsFiles: '**/*.trx'
+
+          searchFolder: '$(resultsDir)'
+
+          mergeTestResults: true
+
+          failTaskOnFailedTests: true
+
+          failTaskOnMissingResultsFile: true
+
+          failTaskOnFailureToPublishResults: true
+
+          publishRunAttachments: false
+
+          testRunTitle: '${{ parameters.applicationName }} Unit Tests'
+
+      # ======================================
+      # 10. Publish code coverage dashboard
+      # ======================================
+
+      - task: PublishCodeCoverageResults@2
+
+        displayName: 'Publish Code Coverage'
+
+        condition: succeededOrFailed()
+
+        inputs:
+
+          summaryFileLocation: '$(resultsDir)/**/coverage.cobertura.xml'
+
+          failIfCoverageEmpty: true
+
+      # ======================================
+      # 11. Publish audit evidence to Nexus
+      # ======================================
+
+      - task: PythonScript@0
+
+        name: publishAudit
+
+        displayName: 'Publish Unit Test Audit Evidence to Nexus'
+
+        condition: always()
+
+        inputs:
+
+          scriptSource: 'filePath'
+
+          scriptPath: '../scripts/testing/publish-audit.py'
+
+          pythonInterpreter: 'python3'
+
+          workingDirectory: '$(Build.SourcesDirectory)'
+
+        env:
+
+          RESULTS_DIR: $(resultsDir)
+
+          APPLICATION_NAME: ${{ parameters.applicationName }}
+
+          NEXUS_REGISTRY: $(nexusRegistry)
+
+          NEXUS_AUDIT_URL: $(nexusAuditUrl)
+
+          NEXUS_USER: $(nexusUser)
+
+          NEXUS_TOKEN: $(nexusToken)

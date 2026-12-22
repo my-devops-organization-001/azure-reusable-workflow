@@ -30,6 +30,7 @@ agent pools before they can run.
 |   |   |-- push-image.yml
 |   |   |-- dast.yml
 |   |   `-- jobs.zip
+      |-- scripts/
 |   `-- deploy/
 |       |-- deploy-aks.yml
 |       |-- deploy-appservice.yml
